@@ -7,14 +7,20 @@
     blocks.member_cap = 40   the writer, the coverage check, duties and merge_or_separate see at most this many
                              members per family — the most prevalent, then the most central. Stamps and ledgers
                              still key on the FULL member set
-    blocks.cluster_chunk     a pile larger than this is drawn in embedding-k-means chunks, then the chunk heads are
-                             drawn once more to union families split across chunks
+    blocks.cluster_chunk     embed at cleanup, then draw both atoms and heads in bounded semantic chunks
     blocks.refile_scope = publishable   the disposer hears pile atoms only when two or more sources report them
 """
 from __future__ import annotations
 
-import math
+import heapq
 from collections import Counter
+
+import numpy as np
+
+_VECTOR_BATCH = 256
+_PROJECTION_DIM = 128
+_FULL_VECTOR_BYTES = 128 * 1024**2
+_SPLIT_SAMPLE = 1024
 
 
 def block_by(ctx) -> str:
@@ -26,7 +32,10 @@ def member_cap(ctx) -> int:
 
 
 def cluster_chunk(ctx) -> int:
-    return int(ctx.config.get("blocks.cluster_chunk", 0) or 0)
+    size = int(ctx.config.get("blocks.cluster_chunk", 0) or 0)
+    if size < 0 or size == 1:
+        raise ValueError("blocks.cluster_chunk must be 0 (off) or at least 2")
+    return size
 
 
 def refile_scope(ctx) -> str:
@@ -55,54 +64,98 @@ def same_block(ctx, fa, fb) -> bool:
     return block_by(ctx) != "function" or not fa or not fb or fa == fb
 
 
+def _vector_batches(ctx, labels):
+    """Read only one batch of full-width vectors at a time, even for a very large family."""
+    for start in range(0, len(labels), _VECTOR_BATCH):
+        batch = labels[start:start + _VECTOR_BATCH]
+        yield batch, ctx.judges.embed(batch)
+
+
+def _centroid(ctx, labels):
+    total = sum(np.sum([vectors[s] for s in batch], axis=0)
+                for batch, vectors in _vector_batches(ctx, labels))
+    return total / (np.linalg.norm(total) or 1.0)
+
+
 def cap_members(ctx, atoms, cap=None):
-    """The members a judge or writer is SHOWN: all of them below the cap, else the most prevalent and, among
-    equals, the most central (cosine to the family's mean vector). -> sorted list. Deterministic."""
+    """Show the most prevalent members, breaking ties by cosine to the family centroid."""
     cap = member_cap(ctx) if cap is None else cap
     atoms = sorted(set(atoms))
     if not cap or len(atoms) <= cap:
         return atoms
-    import numpy as np
-    W = ctx.atoms.sources
-    V = ctx.judges.embed(atoms)
-    mean = np.mean([V[a] for a in atoms], axis=0)
-    mean = mean / (np.linalg.norm(mean) or 1.0)
-    score = {a: (len(W.get(a, ())), float(V[a] @ mean)) for a in atoms}
-    return sorted(sorted(atoms, key=lambda a: (-score[a][0], -score[a][1]))[:cap])
+    sources = ctx.atoms.sources
+    center = _centroid(ctx, atoms)
+    scores = ((-len(sources.get(a, ())), -float(vectors[a] @ center), a)
+              for batch, vectors in _vector_batches(ctx, atoms) for a in batch)
+    return sorted(a for _, _, a in heapq.nsmallest(cap, scores))
 
 
-def kmeans_chunks(ctx, labels, chunk, seed=0):
-    """Split `labels` into chunks of about `chunk` by k-means over their embeddings. -> [[label]]."""
+def _features(ctx, labels, rng):
+    """Keep full vectors for small blocks. For large ones, use a single seeded Gaussian
+    projection across batches. A million projected float32 rows take 488 MiB."""
+    projection = None
+    start = 0
+    for batch, vectors in _vector_batches(ctx, labels):
+        rows = np.asarray([vectors[s] for s in batch], dtype=np.float32)
+        if start == 0:
+            width = rows.shape[1]
+            if width > _PROJECTION_DIM and len(labels) * width * rows.itemsize > _FULL_VECTOR_BYTES:
+                projection = rng.standard_normal((width, _PROJECTION_DIM), dtype=np.float32)
+                width = _PROJECTION_DIM
+            features = np.empty((len(labels), width), dtype=np.float32)
+        if projection is not None:
+            rows = rows @ projection
+            rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-12)
+        features[start:start + len(batch)] = rows
+        start += len(batch)
+    return features
+
+
+def _bisect(features, ids, rng):
+    """Fit two spherical centroids on a bounded sample, then score the whole node in batches."""
+    sample_ids = rng.choice(ids, size=_SPLIT_SAMPLE, replace=False) if len(ids) > _SPLIT_SAMPLE else ids
+    sample = features[sample_ids]
+    a = sample[rng.integers(len(sample))]
+    b = sample[(sample @ a).argmin()]
+    direction = a - b
+    previous = None
+    for _ in range(10):
+        left = sample @ direction >= 0
+        if left.all() or not left.any() or np.array_equal(left, previous):
+            break
+        previous = left
+        a, b = sample[left].mean(axis=0), sample[~left].mean(axis=0)
+        direction = a / (np.linalg.norm(a) or 1.0) - b / (np.linalg.norm(b) or 1.0)
+
+    scores = np.empty(len(ids), dtype=np.float32)
+    for start in range(0, len(ids), _SPLIT_SAMPLE):
+        batch = ids[start:start + _SPLIT_SAMPLE]
+        scores[start:start + len(batch)] = features[batch] @ direction
+    left = scores >= 0
+    # Limit depth even with identical vectors or an isolated outlier. Stable ties follow label order.
+    if not len(ids) / 4 <= left.sum() <= 3 * len(ids) / 4:
+        order = np.argsort(scores, kind="stable")
+        left[:] = False
+        left[order[:len(ids) // 2]] = True
+    return ids[left], ids[~left]
+
+
+def kmeans_chunks(ctx, labels, chunk, seed=None):
+    """Bisect until every leaf fits a text draw. No pairwise or corpus-by-centroid matrix."""
     labels = sorted(set(labels))
     if chunk <= 0 or len(labels) <= chunk:
         return [labels]
-    import numpy as np
-    V = ctx.judges.embed(labels)
-    X = np.array([V[s] for s in labels])
-    k = math.ceil(len(labels) / chunk)
-    rng = np.random.default_rng(seed)
-    cent = X[rng.choice(len(labels), size=k, replace=False)]
-    assign = np.zeros(len(labels), dtype=int)
-    for it in range(25):
-        new = (X @ cent.T).argmax(axis=1)
-        if np.array_equal(new, assign) and it > 0:
-            break
-        assign = new
-        for j in range(k):
-            pts = X[assign == j]
-            if len(pts):
-                c = pts.mean(axis=0)
-                cent[j] = c / (np.linalg.norm(c) or 1.0)
-    out = []
-    for j in range(k):
-        grp = [labels[i] for i in range(len(labels)) if assign[i] == j]
-        if not grp:
-            continue
-        if len(grp) > int(chunk * 1.5) and len(grp) < len(labels):
-            out += kmeans_chunks(ctx, grp, chunk, seed + 1)
+    rng = np.random.default_rng(ctx.config.get("seed", 0) if seed is None else seed)
+    features = _features(ctx, labels, rng)
+    pending = [np.arange(len(labels))]
+    chunks = []
+    while pending:
+        ids = pending.pop()
+        if len(ids) <= chunk:
+            chunks.append([labels[i] for i in ids])
         else:
-            out.append(sorted(grp))
-    return out or [labels]
+            pending.extend(_bisect(features, ids, rng))
+    return chunks
 
 
 def assign_nearest(ctx, orphans, parts):
@@ -110,24 +163,9 @@ def assign_nearest(ctx, orphans, parts):
     orphans, parts = list(orphans), [list(p) for p in parts]
     if not orphans or not any(parts):
         return {}
-    import numpy as np
-    V = ctx.judges.embed(sorted(set(orphans) | {m for p in parts for m in p}))
-    cents = []
-    for p in parts:
-        if p:
-            c = np.mean([V[m] for m in p], axis=0)
-            cents.append(c / (np.linalg.norm(c) or 1.0))
-        else:
-            cents.append(None)
-    out = {}
-    for o in orphans:
-        best, best_s = None, -2.0
-        for i, c in enumerate(cents):
-            if c is not None and float(V[o] @ c) > best_s:
-                best, best_s = i, float(V[o] @ c)
-        if best is not None:
-            out[o] = best
-    return out
+    centers = {i: _centroid(ctx, p) for i, p in enumerate(parts) if p}
+    return {o: max(centers, key=lambda i: float(vectors[o] @ centers[i]))
+            for batch, vectors in _vector_batches(ctx, orphans) for o in batch}
 
 
 def publishable_pile(ctx, pile, min_prev=2):

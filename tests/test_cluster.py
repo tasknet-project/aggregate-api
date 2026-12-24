@@ -87,7 +87,7 @@ def test_seed_holds_every_atom_in_the_pile(ctx):
 
 def test_group_chunked_unions_across_chunks(agg, monkeypatch):
     ctx = _ctx(agg, {k: {"w"} for k in ["a1", "a2", "b1", "a3", "b2", "c1"]})
-    ctx.config["blocks"]["cluster_chunk"] = 3
+    ctx.config["blocks"]["cluster_chunk"] = 4  # the four distinct heads fit a single reconciliation draw
     monkeypatch.setattr(blocks, "kmeans_chunks", lambda ctx, labels, chunk, seed=0: [labels[:3], labels[3:]])
     calls = []
 

@@ -77,7 +77,7 @@ batch:                       # the OpenAI Batch API prefill (half price, blockin
 blocks:                      # the postings-scale knobs; all off = an interview build, byte-identical
   by: ""                     # "function": compare only within one FJA worker function
   member_cap: 0              # members shown to the writer and judges (0 = all)
-  cluster_chunk: 0           # k-means chunks for a large pile (0 = one draw)
+  cluster_chunk: 0           # >=2: embed cleaned tasks and bound each k-means/text draw (atoms and heads). 0 = off
   refile_scope: ""           # "publishable": the disposer hears pile atoms with >= 2 sources only
 
 evaluate:

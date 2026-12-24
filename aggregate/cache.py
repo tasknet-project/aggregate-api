@@ -16,6 +16,9 @@ import atexit
 import json
 import sqlite3
 import threading
+from collections import OrderedDict
+from contextlib import closing
+from itertools import islice
 from pathlib import Path
 
 from .lib import atomic_write, sha256, sha256_short
@@ -120,18 +123,19 @@ class Cache:
 
 
 class Embeddings:
-    """Content-keyed embedding store: a SQLite KV file (WAL, many readers, serialised writers) plus a per-process
-    memo of UNIT vectors bounded by the keys used this run. `embed(texts)` SELECTs only the keys it needs and asks
-    the model for the misses in batches of 256."""
+    """Content-keyed SQLite store with a bounded in-process memo of unit vectors.
+    Commit each provider batch so an interrupted cleanup can resume from disk."""
 
     BATCH = 256
+    MEM_LIMIT = 2048
 
     def __init__(self, dir, model: str, engine):
         self.dir = Path(dir)
         self.model = model
         self.engine = engine
         self.db = str(self.dir / "embeddings.sqlite")
-        self._mem: dict[str, object] = {}
+        self._mem = OrderedDict()
+        self._mem_lock = threading.Lock()
         self._init_lock = threading.Lock()
         self._ready = False
 
@@ -145,43 +149,63 @@ class Embeddings:
                     self.dir.mkdir(parents=True, exist_ok=True)
                     c = sqlite3.connect(self.db, timeout=60)
                     c.execute("PRAGMA journal_mode=WAL")
-                    c.execute("PRAGMA synchronous=NORMAL")
                     c.execute("CREATE TABLE IF NOT EXISTS emb (k TEXT PRIMARY KEY, v BLOB)")
                     c.commit()
                     c.close()
                     self._ready = True
         conn = sqlite3.connect(self.db, timeout=60)
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=60000")
         return conn
 
+    def _fetch(self, conn, keys, *, warm=False):
+        """One batch. During cleanup only check for key presence, skipping the large vector blobs."""
+        import numpy as np
+        columns = "k, NULL" if warm else "k, v"
+        found = dict(conn.execute(f"SELECT {columns} FROM emb WHERE k IN ({','.join('?' * len(keys))})",
+                                  tuple(keys.values())))
+        miss = [s for s, k in keys.items() if k not in found]
+        if miss:
+            resp = self.engine.with_retries(
+                lambda: self.engine.client(self.model).embeddings.create(model=self.model, input=miss),
+                label=self.model)
+            data = {getattr(d, "index", i): d.embedding for i, d in enumerate(resp.data)}
+            if len(resp.data) != len(miss) or data.keys() != set(range(len(miss))):
+                raise ValueError(f"{self.model} returned invalid embedding indices for {len(miss)} inputs")
+            insert = {}
+            for i, s in enumerate(miss):
+                vec = np.asarray(data[i], dtype=np.float32)
+                if vec.ndim != 1 or not vec.size or vec.size != len(data[0]) or not np.isfinite(vec).all():
+                    raise ValueError(f"{self.model} returned an invalid embedding")
+                insert[keys[s]] = vec.tobytes()
+            conn.executemany("INSERT OR IGNORE INTO emb (k, v) VALUES (?, ?)", insert.items())
+            conn.commit()
+            found.update(insert)
+        return found
+
+    def warm(self, texts):
+        """Persist distinct cleaned tasks without retaining the corpus's vectors in RAM."""
+        texts = iter(texts)
+        with closing(self._conn()) as conn:
+            while batch := list(islice(texts, self.BATCH)):
+                self._fetch(conn, {s: self.key(s) for s in batch}, warm=True)
+
     def __call__(self, texts):
         import numpy as np
-        texts = list(texts)
         keys = {s: self.key(s) for s in texts}
-        unit = lambda a: a / (np.linalg.norm(a) or 1.0)
-        need = sorted({keys[s] for s in texts if keys[s] not in self._mem})
+        with self._mem_lock:
+            vectors = {k: self._mem[k] for k in keys.values() if k in self._mem}
+        need = [s for s, k in keys.items() if k not in vectors]
         if need:
-            conn = self._conn()
-            try:
-                for i in range(0, len(need), 900):
-                    chunk = need[i:i + 900]
-                    rows = conn.execute("SELECT k, v FROM emb WHERE k IN (%s)" % ",".join("?" * len(chunk)), chunk)
-                    for k, v in rows:
-                        self._mem[k] = unit(np.frombuffer(v, dtype=np.float32).astype(np.float64))
-                miss = sorted({s for s in texts if keys[s] not in self._mem})
-                insert = []
-                for i in range(0, len(miss), self.BATCH):
-                    chunk = miss[i:i + self.BATCH]
-                    resp = self.engine.with_retries(
-                        lambda: self.engine.client(self.model).embeddings.create(model=self.model, input=chunk),
-                        label=self.model)
-                    for s, d in zip(chunk, resp.data):
-                        vec = np.asarray(d.embedding, dtype=np.float32)
-                        insert.append((keys[s], vec.tobytes()))
-                        self._mem[keys[s]] = unit(vec.astype(np.float64))
-                if insert:
-                    conn.executemany("INSERT OR IGNORE INTO emb (k, v) VALUES (?, ?)", insert)
-                    conn.commit()
-            finally:
-                conn.close()
-        return {s: self._mem[keys[s]] for s in texts}
+            with closing(self._conn()) as conn:
+                for i in range(0, len(need), self.BATCH):
+                    batch = {s: keys[s] for s in need[i:i + self.BATCH]}
+                    for k, blob in self._fetch(conn, batch).items():
+                        vec = np.frombuffer(blob, dtype=np.float32).astype(np.float64)
+                        vectors[k] = vec / (np.linalg.norm(vec) or 1.0)
+                    with self._mem_lock:
+                        for k in batch.values():
+                            self._mem[k] = vectors[k]
+                        while len(self._mem) > self.MEM_LIMIT:
+                            self._mem.popitem(last=False)
+        return {s: vectors[k] for s, k in keys.items()}
