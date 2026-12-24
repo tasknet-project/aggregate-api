@@ -64,11 +64,19 @@ class Aggregator:
     # ── processing ────────────────────────────────────────────────────────────────────────────────
     def process(self, rows, **kw) -> Atoms:
         """Raw task rows -> atoms: normalize (split, filter, rewrite, debrand) then dedup. `rows` may also be
-        {instrument: rows}: each is processed on its own and the results combined (Atoms.combine)."""
+        {instrument: rows}: each is processed on its own and the results combined (Atoms.combine).
+        With blocks.cluster_chunk enabled, cache embeddings of the final distinct task texts."""
+        from .aggregation import blocks
         from .processing import dedup, normalize
-        if isinstance(rows, dict):
-            return Atoms.combine({inst: self.process(r, **kw) for inst, r in rows.items()})
-        return dedup(normalize(self._root, rows, **kw))
+
+        def clean(part):
+            return dedup(normalize(self._root, part, **kw))
+
+        chunk = blocks.cluster_chunk(self._root)
+        atoms = Atoms.combine({inst: clean(r) for inst, r in rows.items()}) if isinstance(rows, dict) else clean(rows)
+        if chunk and atoms:
+            self._root.embeddings.warm(atoms)
+        return atoms
 
     def condense(self, atoms, **kw):
         """Key + near-duplicate merge over FJA-field atoms -> (Atoms, mapping)."""

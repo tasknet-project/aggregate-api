@@ -4,7 +4,7 @@
     build = cluster.propose(ctx, build)       # draw over the pile, append the new families (head-only)
     n_new = len(build["draw_pile_log"]["founded"])
 
-One call sees every atom in the pile at once (prompts/aggregation/cluster/cluster.txt) and returns
+Each call sees a pile or one semantic chunk (prompts/aggregation/cluster/cluster.txt) and returns
 `[{"head", "members"}]`; the same partitioner serves the first round of a fresh build (the whole corpus) and
 every later round (what refile left). It may leave atoms UNFILED by design — that pile is what the next round
 reads. A family publishes only on min_sources distinct sessions; survivors are appended head-only for
@@ -16,12 +16,11 @@ from __future__ import annotations
 import re
 import sys
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 
 from .. import families
 from ..cache import NoCache
 from ..engine import bare_model
-from ..lib import sha256
+from ..lib import bounded_map, sha256
 from . import blocks
 
 SEP = "␟"
@@ -125,47 +124,60 @@ def group(ctx, task_labels):
     return ctx.cache.memo("rollup_decompose_groups", key, compute)
 
 
+def _draw_chunks(ctx, labels, chunk):
+    """Run bounded text draws in deterministic chunk order, including for large sets of heads."""
+    if len(labels) <= chunk:
+        yield from group(ctx, sorted(labels)) or []
+        return
+    chunks = blocks.kmeans_chunks(ctx, labels, chunk)
+    print(f"  group_chunked: {len(labels):,} labels in {len(chunks):,} chunks", file=sys.stderr, flush=True)
+    draws = bounded_map(lambda part: group(ctx, part) or [], chunks, ctx.workers_for("cluster"))
+    for groups in draws:
+        yield from groups
+
+
+def _draw_block(ctx, labels, chunk):
+    """Reconcile across leaves before applying the source floor. Each level maps heads back
+    to original atoms. Omitted heads keep their members, omitted atoms stay in the pile."""
+    if len(labels) <= chunk:
+        return group(ctx, labels) or []
+    by_head = defaultdict(list)
+    for g in _draw_chunks(ctx, labels, chunk):
+        by_head[g["head"]].extend(g["members"])
+
+    # A model can leave almost everything separate. Bound the number of levels even if
+    # only one pair merges per round, and stop immediately when there is no reduction.
+    for _ in range(len(by_head).bit_length()):
+        if len(by_head) < 2:
+            break
+        count = len(by_head)
+        merged = defaultdict(list)
+        for g in _draw_chunks(ctx, list(by_head), chunk):
+            parts = [h for h in g["members"] if h in by_head]
+            if parts:
+                head = g["head"] if len(parts) > 1 else parts[0]
+                for h in parts:
+                    merged[head].extend(by_head.pop(h))
+        for h, members in by_head.items():
+            merged[h].extend(members)
+        by_head = merged
+        if count <= chunk or len(by_head) >= count:
+            break
+    return [{"head": head, "members": sorted(members)} for head, members in by_head.items()]
+
+
 def group_chunked(ctx, pile):
-    """The draw over a pile too large for one call (blocks.cluster_chunk). Chunks are k-means over the atoms'
-    embeddings, inside one source-function block when blocking is on; the chunk HEADS are then drawn once more
-    and heads grouped together union their members. With the knob unset this is exactly `group`."""
+    """Embed and partition the pile before text clustering, keeping all draws within function blocks."""
     chunk = blocks.cluster_chunk(ctx)
-    if not chunk or len(pile) <= chunk:
+    if not chunk:
         return group(ctx, pile) or []
+    if blocks.block_by(ctx) != "function":
+        return _draw_block(ctx, pile, chunk)
     meta = ctx.atoms.meta
     by_fn = defaultdict(list)
     for a in pile:
-        by_fn[meta.get(a, {}).get("function", "") if blocks.block_by(ctx) == "function" else ""].append(a)
-    chunks = [ch for fn in sorted(by_fn) for ch in blocks.kmeans_chunks(ctx, by_fn[fn], chunk)]
-    print(f"  group_chunked: {len(pile)} atoms in {len(chunks)} chunk(s) of {min(map(len, chunks))}-{max(map(len, chunks))} "
-          "atoms; drawing in parallel", file=sys.stderr, flush=True)
-    done = [0]
-
-    def one(ch):
-        g = group(ctx, ch) or []
-        done[0] += 1
-        print(f"  group_chunked: chunk {done[0]}/{len(chunks)} ({len(ch)} atoms) -> {len(g)} group(s)", file=sys.stderr, flush=True)
-        return g
-    with ThreadPoolExecutor(max_workers=min(len(chunks), ctx.workers_for("cluster"))) as ex:
-        first = [g for gs in ex.map(one, chunks) for g in gs]
-    if len(first) < 2:
-        return first
-    by_head = defaultdict(list)
-    for g in first:
-        by_head[g["head"]].append(g)
-    second = group(ctx, sorted(by_head)) or []
-    merged, used = [], set()
-    for g2 in second:
-        parts = [g for h in g2["members"] for g in by_head.get(h, [])]
-        if not parts:
-            continue
-        members = sorted({m for p in parts for m in p["members"]})
-        head = g2["head"] if len(parts) > 1 else parts[0]["head"]
-        merged.append({"head": head, "members": members})
-        used.update(id(p) for p in parts)
-    merged += [g for g in first if id(g) not in used]
-    print(f"  group_chunked: heads draw unioned {len(first)} -> {len(merged)} group(s)", file=sys.stderr)
-    return merged
+        by_fn[meta.get(a, {}).get("function", "")].append(a)
+    return [g for fn in sorted(by_fn) for g in _draw_block(ctx, by_fn[fn], chunk)]
 
 
 def admit(groups, sources, min_sources, floor=None):
@@ -173,7 +185,7 @@ def admit(groups, sources, min_sources, floor=None):
     aggregation/floor.py); without it, min_sources distinct sources."""
     kept, thin = [], []
     for g in groups:
-        w = sorted(set().union(*(set(sources[m]) for m in g["members"])))
+        w = sorted({w for m in g["members"] for w in sources[m]})
         rec = {"sid": families.new_sid(), "head": g["head"], "members": g["members"], "sources": w, "prevalence": len(w)}
         ok = floor(g["head"], w) if floor is not None else len(w) >= min_sources
         (kept if ok else thin).append(rec)
@@ -221,7 +233,7 @@ def propose(ctx, build) -> dict:
         fl = ctx.floor
         if fl.multi:
             fl.prefill([(g["head"], {w for m in g["members"] for w in W.get(m) or ()}) for g in groups])
-        fams, _thin = admit(groups, {m: set(W.get(m) or ()) for m in pile}, ctx.min_sources,
+        fams, _thin = admit(groups, W, ctx.min_sources,
                             floor=fl.clears if fl.multi else None)
         consumed = set()
         for f in fams:

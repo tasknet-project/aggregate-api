@@ -7,7 +7,22 @@ import os
 import re
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
+
+
+def bounded_map(fn, items, workers):
+    """Like ThreadPoolExecutor.map, keeping at most two jobs per worker in flight on Python 3.10+."""
+    items = iter(items)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque(pool.submit(fn, x) for x in islice(items, 2 * workers))
+        for item in items:
+            yield pending.popleft().result()
+            pending.append(pool.submit(fn, item))
+        for future in pending:
+            yield future.result()
 
 
 def sha256(text: str) -> str:

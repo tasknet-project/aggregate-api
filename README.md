@@ -63,6 +63,55 @@ the chain uses `function` to keep comparisons within one
 worker function when `blocks.by: function` is set. `Atoms.read` also accepts the older column names
 (`session_id` or `worker`, `task_name`, `onet_code`, `onet_title`) from interviews.
 
+### Embedding-based clustering at scale (WildChat)
+
+Suppose you have extracted a list of atomic tasks per [WildChat](https://huggingface.co/datasets/allenai/WildChat-1M)
+conversation and selected the conversations for one occupation. Extraction happens outside the API.
+In this illustrative example each chat is one source, even if it reports several tasks.
+
+```python
+from aggregate import Aggregator, Config
+
+chat_ids = ["c17", "c23", "c42"]  # stable IDs from your extraction
+tasks_by_chat = [
+    ["Draft a motion.", "Review a contract."],
+    ["Prepare motions for filing."],
+    ["Check a contract for risks.", "Draft a motion."],
+]
+rows = (
+    {"source": source, "title": "Lawyers", "task": task.strip(), "status": "extracted"}
+    for source, tasks in zip(chat_ids, tasks_by_chat, strict=True)
+    for task in tasks if task.strip()
+)
+cfg = Config.load(blocks={"cluster_chunk": 512, "member_cap": 40}, batch={"items": True})
+agg = Aggregator(cfg, workdir="results/lawyers")
+atoms = agg.process(rows)  # deduplicate and embed the cleaned tasks
+build = agg.build(atoms)   # k-means, then iterative language-model clustering
+```
+
+With `blocks.cluster_chunk` enabled, `process` embeds each distinct task after cleanup. The
+`extracted` status above skips rewriting already-cleaned atoms. With `added`, `edited` or `confirmed`,
+embedding follows normalization and debranding. Each batch of up to 256 vectors is saved in SQLite
+under `cache_dir`. Reuse that directory and `models.embed` across runs. A build from CSV fills
+missing embeddings on demand.
+
+At an assumed 2.1 tasks per chat and 20 tokens per task, each chat contributes about 42 tokens of
+task text. A million chats yield about 2.1 million task rows before deduplication.
+A full 512-task clustering call would contain roughly 10,240 tokens of task text, plus numbering
+and instructions. The limit counts items, so reduce it for longer tasks. Conversation transcripts
+never enter the clustering prompt.
+
+On each cycle, piles above the limit are split by bisecting spherical k-means before the text model
+groups tasks. Oversized sets of proposed headings go through the same bounded process. The source
+floor applies after reconciliation. Small piles like the example fit in one draw. The default
+`cluster_chunk: 0` keeps the original single draw and skips cleanup-time embedding.
+
+For large blocks the partitioner uses a seeded 128-dimensional projection (about 488 MiB per million
+distinct tasks). Allow additional memory for rows and source sets. The SQLite cache stores the
+original vectors at four bytes per dimension, about 25.8 GB before indexes and overhead for
+2.1 million distinct tasks at 3,072 dimensions. `member_cap` limits the examples shown to the
+writer and judges. Coverage checks can still require a model verdict per task.
+
 ### The build
 
 `agg.build` returns a dict and saves it as `workdir/build.json`. `core` holds one entry per published family:

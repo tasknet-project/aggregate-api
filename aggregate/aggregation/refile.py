@@ -15,9 +15,9 @@ from __future__ import annotations
 import collections
 import math
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 from .. import families
+from ..lib import bounded_map
 from . import blocks
 
 
@@ -55,20 +55,24 @@ def _ask(ctx, jobs):
 
 def excluded(ctx, core, unfiled=()):
     """-> (missing, off_home) where off_home = {atom: (owner statement, [other covering statements])}."""
-    labels = [c["statement"] for c in core]
+    labels = {c["statement"] for c in core}
     owner = {m: c["statement"] for c in core for m in (c.get("members") or [])}
     for a in unfiled:
         owner.setdefault(a, None)
     atoms = sorted(owner)
-    own_ok = _ask(ctx, [(a, owner[a]) for a in atoms if owner.get(a) in labels])
-    failed = [a for a in atoms if owner[a] not in own_ok.get(a, [])]
-    rest = _ask(ctx, [(a, L) for a, L in cover_pairs(ctx, failed, labels, owner) if L != owner.get(a)])
+    # Keep the next cycle's coverage scan from loading the entire pile's vectors and prompts at once.
+    size = 1024 if blocks.cluster_chunk(ctx) else max(1, len(atoms))
     missing, off_home = [], {}
-    for a in failed:
-        hits = [L for L in rest.get(a, []) if L != owner.get(a)]
-        off_home[a] = (owner.get(a), hits)
-        if not hits:
-            missing.append(a)
+    for start in range(0, len(atoms), size):
+        batch = atoms[start:start + size]
+        own_ok = _ask(ctx, [(a, owner[a]) for a in batch if owner[a] in labels])
+        failed = [a for a in batch if owner[a] not in own_ok.get(a, [])]
+        rest = _ask(ctx, [(a, L) for a, L in cover_pairs(ctx, failed, labels, owner) if L != owner[a]])
+        for a in failed:
+            hits = rest.get(a, [])
+            off_home[a] = (owner[a], hits)
+            if not hits:
+                missing.append(a)
     return missing, off_home
 
 
@@ -151,10 +155,9 @@ def place(ctx, build):
                 pass
         n2 = ctx.judges.dispose_many(need2, draw=2) if need2 else 0
         print(f"  disposer batched: {n1} first-draw + {n2} second-draw verdicts prefilled over {len(items)} atoms", file=sys.stderr)
-    with ThreadPoolExecutor(max_workers=ctx.workers_for("refile")) as ex:
-        fates = dict(zip(ask, ex.map(lambda it: _try_dispose(ctx, *it), items)))
+    fates = list(bounded_map(lambda it: _try_dispose(ctx, *it), items, ctx.workers_for("refile")))
     consumed, released = set(), []
-    for atom, v in fates.items():
+    for atom, v in zip(ask, fates):
         log["fates"][atom] = v.get("fate")
         t = v.get("task")
         home = owner.get(atom)
